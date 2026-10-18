@@ -1,1 +1,4 @@
 ## Reordering Events
+When it comes to real time collaboration, one of the biggest problems occurs when two or more requests want to update the same resource. In the case of reordering event stops, it's very likely that any single stop can undergo several writes. To accomplish reordering, the frontend and backend agree on a fractional-indexing system with random jittering. This provides a performant way to update the list without having to recalculate the entire sort for every other element. This approach greatly reduces the chances of collision - say two editors happen to move the same stop to an identical position with an identical fractional index key. 
+
+The obvious solution to this would be to introduce a row level lock `SELECT FOR NO KEY UPDATE`. But in large connection pools where multiple users edit the same data, this can potentially lead to 
