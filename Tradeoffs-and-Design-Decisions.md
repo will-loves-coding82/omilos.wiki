@@ -24,24 +24,58 @@ My goal here was twofold: Minimize collisions and provide low latency. So I sett
 
 
 ## Real-time Updates
-Omilos uses AWS AppSync to implement real-time capabilities between connected clients and TanStack Query to manage each user's cache keys to ensure their data remains up to date when something changes.
+Omilos uses AWS AppSync Events to push changes to everyone viewing an event, and TanStack Query to keep each client's cached data up to date.
 
 ### Why AppSync?
-AppSync abstracts away of lot of low level implementation when building websockets. At first, I considered making my own websocket using Golang which would have been entirely reasonable for this project. However this would mean managing client connections/disconnections, authentication, and custom fan-out logic across different events. With AppSync, all of this is handled automatically at scale.
-
+A custom WebSocket server in Go would have been a reasonable choice for this project. However, it would have meant building connection and reconnection handling, authentication, and fan-out to every event's subscribers ourselves. AppSync Events provides all of that as a managed service that scales on its own, so the app only has to publish messages and subscribe to channels.
 
 ### Why TanStack Query?
-TanStack Query offers several benefits, especially when dealing with client components that need to fetch data directly. It provides APIs that monitor/manage the lifecycle of the data as it travels the network and manages server state automatically through caching strategies.
+Most of the event page is client components that fetch their own data. TanStack Query caches that data and tracks each request through its lifecycle. It also has APIs to mark cached data stale and refetch it, which is what the real-time layer is built on.
 
+### How they work together
+Connecting
+When a user opens an event, the client opens a WebSocket to AppSync and subscribes to that event's channel, /events/<eventId>. AppSync is configured with Clerk as an OIDC provider:
 
-### How do these work together?
-When any user opens an event, this begins a handshake request to the AppSync endpoint to open a persistent channel so they can publish and subscribe messages. For additional security, AppSync is configured so that each user's Clerk JSON Web Tokens are sent in the request's authorization header and verified against Clerk's discovery endpoint. This ensures that only authenticated users can communicate over AppSync.
+Every connection, subscription and publish request carries the user's Clerk session token (a JWT).
+AppSync checks each token's signature against Clerk's published keys.
+Only signed-in users can connect.
 
-At this point, when one user performs an action such as editing a member's role, this action is sent over the channel so that other subscribed clients can listen to those changes and update their UI with the freshest data. While it might be trivial to simply invalidate the user's cache key, this can lead to unintended side effects.
+### Publishing changes
+When a user makes a change, such as reordering stops or editing a member's role, this happens:
 
-For example, let's say that you and another user happened to trigger a change that should udpate the stops cache on both your clients. While your mutation is in-flight, the other user's message arrives via the websocket channel and triggers an immediate refetch, overwriting any optimistic updates on your end before yours settles. To fix this, the client code will map incoming messages to their query keys - and each of these mapped query keys get stored temporarily in a pending hash table indicating that we should wait to invalidate until no mutations you incurred are in flight. A mutation cache observer will listen to the cache for any event changes, especially when your request settles, to check if there are no mutations. If so, then we invalidate all pending query keys, otherwise we wait.
+A server action writes the change through the Go API.
+If the write succeeds, the server publishes a short message to the event's channel, such as { "type": "stops" }.
+Every subscribed client receives it and maps the message type to the query keys it affects. For example, stop_deleted refreshes both the stop list and the event.
+Those queries are invalidated and refetched from the API.
+Messages only say what changed and never carry the data itself, so the API remains the single source of truth.
 
-This means that while you're mutating data, other member's changes won't appear a few hundred milliseconds later than they otherwise would which is much better than seeing a visual snapback.
+Role changes also open a modal for the affected user, asking them to refresh so their new permissions apply.
+
+### Avoiding snap-back during your own edits
+Invalidating a query as soon as a message arrives can undo your own optimistic updates. For example:
+
+You drag a stop to a new position. The UI updates immediately, before the server has confirmed it.
+While your request is in flight, another member's change triggers a stops message.
+Refetching right away returns the stop order from before your write committed. Your stop jumps back to its old position.
+Your request finishes, the data refetches again, and the stop jumps forward again.
+The same thing happens when you make two edits in quick succession: your first edit's own message refetches data that doesn't yet include your second edit.
+
+To prevent this, the hook queues invalidations while you have changes in flight:
+
+- Queueing: Incoming query keys are added to a pending map. Keys are deduplicated, so several messages for the same data cause only one refetch.
+- Fast path: If no mutation is running, which is the usual case, the keys are invalidated immediately.
+- Waiting: Otherwise, a listener on TanStack Query's mutation cache checks after every mutation update. Once no mutations are running, it invalidates all queued keys at once.
+The trade-off is that while you're editing, other members' changes appear a few hundred milliseconds later than they otherwise would. That's much better than a visible snap-back.
+
+### Reconnecting
+If the connection drops, the client reconnects with exponential backoff, starting at 1 second and capped at 30 seconds. Each attempt uses a fresh Clerk token. AppSync doesn't replay messages that were missed, so after a reconnect the client refetches the event, its stops and its members once to catch up.
+
+### Location sharing
+Live locations use a separate channel, /locations/<eventId>. Clients publish their own position every 30 seconds while sharing is on. Each client keeps other members' positions in local state rather than in TanStack Query, because they change constantly and never need to be fetched from the API.
+
+### Current limitations
+AppSync doesn't yet check event membership on subscribe, so any signed-in user could subscribe to any event's channel.
+Any signed-in client could publish to the events channel. The potential fix is to publish from the Go backend using IAM credentials.
 
 
 
