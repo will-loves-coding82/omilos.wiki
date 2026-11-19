@@ -39,7 +39,9 @@ When any user opens an event, this begins a handshake request to the AppSync end
 
 At this point, when one user performs an action such as editing a member's role, this action is sent over the channel so that other subscribed clients can listen to those changes and update their UI with the freshest data. While it might be trivial to simply invalidate the user's cache key, this can lead to unintended side effects.
 
-For example, let's say that you and another user happened to trigger a change that should udpate the stops cache on both your client devices. While your mutation is in-flight, another's user's event message triggers an immediate refetch, overwriting any optimistic updates.
+For example, let's say that you and another user happened to trigger a change that should udpate the stops cache on both your clients. While your mutation is in-flight, the other user's message arrives via the websocket channel and triggers an immediate refetch, overwriting any optimistic updates on your end before yours settles. To fix this, the client code will map incoming messages to their query keys - and each of these mapped query keys get stored temporarily in a pending hash table indicating that we should wait to invalidate until no mutations you incurred are in flight. A mutation cache observer will listen to the cache for any event changes, especially when your request settles, to check if there are no mutations. If so, then we invalidate all pending query keys, otherwise we wait.
+
+This means that while you're mutating data, other member's changes won't appear a few hundred milliseconds later than they otherwise would which is much better than seeing a visual snapback.
 
 
 
